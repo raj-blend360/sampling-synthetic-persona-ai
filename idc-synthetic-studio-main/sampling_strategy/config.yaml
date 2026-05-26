@@ -1,0 +1,381 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Synthetic Studio — Unified Config
+#
+# QUICK START:
+#   1. Set `scenario:` to s1, s2, or s3
+#   2. Run the matching command:
+#      S1: python main.py --crm data/crm.csv --epsilon data/epsilon.csv
+#      S2: python main.py --spec data/spec.csv --epsilon data/epsilon.csv --n 100
+#      S3: python main.py --epsilon data/epsilon.csv --dictionary data/dict.xlsx --n 50
+#   3. On repeat runs with the same client, add --skip-schema-negotiation
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Routing ───────────────────────────────────────────────────────────────────
+# The single switch that controls which pipeline runs.
+# Change this value — nothing else needs to change to switch scenarios.
+scenario: s3    # s1 = CRM export | s2 = segment stats | s3 = free-text query
+
+# ── LLM ───────────────────────────────────────────────────────────────────────
+# Pulled from your .env file at runtime — never hardcode keys here.
+# temperature: 0.2 keeps the LLM deterministic (low creativity) which is
+# correct for schema negotiation — you want consistent column mappings.
+llm:
+  provider: ${LLM_PROVIDER}    # set in .env
+  model: ${LLM_MODEL}          # set in .env
+  max_tokens: 2048
+  temperature: 0.2             # low = more deterministic; do not raise above 0.3
+
+# ── Schema negotiation ────────────────────────────────────────────────────────
+# Controls how the LLM maps client columns to internal roles on the first run.
+# Results are cached in s1.crm_columns / s2.spec_columns / s3.hard_filters
+# after the first run — use --skip-schema-negotiation on subsequent runs.
+schema_negotiation:
+  sample_rows: 5               # number of example rows shown to the LLM for context
+  confidence_threshold: 0.85   # LLM must be >= 85% confident to accept a mapping;
+                               # lower this (e.g. 0.65) if too many filters are skipped
+
+  # S1 — semantic concepts the LLM must find in the CRM file
+  # required_fields: pipeline fails if these cannot be mapped
+  # optional_fields: mapped if found; left as missing_fields if not
+  required_fields:
+  - age
+  - income
+  optional_fields:
+  - gender
+  - education
+  - digital_usage
+  - tenure
+  - products
+
+  # S2 — roles the LLM must identify in the segment spec file
+  required_roles:
+  - segment_id       # unique identifier per segment
+  - label            # human-readable segment name
+  - age_constraint   # age value or range for the segment
+  - income_constraint  # income bracket or range for the segment
+  - allocation       # share of total personas (must sum to ~100%)
+
+  # field_descriptions — natural language descriptions of each internal semantic role, shown to the LLM during Step 1 schema negotiation.
+  # The LLM uses these to map client CRM columns to internal roles accurately, even when the client uses unusual column names.
+  #
+  # Add client-specific fields here if the client's CRM has columns outside the standard list — the LLM will have better context for mapping them.
+  field_descriptions:
+    id: >
+      Unique customer identifier. Any primary-key or account-number column.
+    age: >
+      Customer age in years (integer). May be stored as a birth date — use date_to_age transform.
+    income: >
+      Annual household income in whole dollars. May be a banded string (e.g. "$50K-$75K") — use currency_to_int or band_to_midpoint.
+    gender: >
+      Customer gender. Typically M/F or Male/Female strings.
+    education: >
+      Highest education level (e.g. High School, Bachelor, Graduate). Ordinal categorical — often absent in CRM, Epsilon provides it.
+    digital_usage: >
+      Digital engagement level or channel preference. Often absent in CRM — Epsilon provides it via MT_ propensity flags.
+    tenure: >
+      How long the customer has been with the institution. May be stored in months — use months_to_years transform.
+    products: >
+      Products held by the customer (e.g. Checking, Savings, Mortgage). Often a comma-separated multi-value string — will be binarised.
+
+# ── Sampling ──────────────────────────────────────────────────────────────────
+# Seeds the random number generator for reproducibility.
+# Same seed + same data = identical output every time.
+# Change this if you want a different random draw from the same Epsilon pool.
+sampling:
+  random_state: 42
+
+# ── Band join / filter ────────────────────────────────────────────────────────
+# Controls how Epsilon records are matched to CRM records (S1) or
+# segment constraints (S2), and how the pool is filtered for S3.
+band_join:
+  min_pool_size: 50            # if fewer than 50 Epsilon records match, the pipeline widens tolerances automatically rather than failing;
+                               # raise this for stricter quality, lower for thin data
+
+  soft_constraint_multiplier: 1.5  # S3 only — widens hard_filter bounds by 1.5x before applying them, to avoid empty pools; raise if S3 consistently returns thin pools
+
+  age_single_value_slack: 10   # S2 only — when spec has avg_age (not a range), creates a ±10 year window around it;
+                               # e.g. avg_age=44 → age range [34, 54]
+
+  open_bracket_cap: 500000     # income upper bound for open-ended brackets like ">$170K"; e.g. ">$170K" becomes [$170K, $500K]
+
+  income_jitter:
+    enabled: true              # adds small random variation to income values so personas don't all cluster at bracket midpoints
+    rounding: 1000             # jittered income rounded to nearest $1,000
+    open_bracket_cap: 50000    # separate cap for jitter on open-ended income brackets
+
+# ── IPF (Iterative Proportional Fitting) ─────────────────────────────────────
+# IPF reweights Epsilon records to match your target demographic distribution.
+# Used by S2 (per segment) and S3 (toward soft_targets).
+ipf:
+  max_iterations: 100          # ceiling before IPF gives up; 100 is sufficient for most distributions — raise only if seeing "did not converge" warnings
+
+  convergence_threshold: 0.001 # how close weights must get before declaring success; lower = more precise but slower
+
+  max_weight_ratio: 10.0       # no single Epsilon record can be weighted more than 10x the average — prevents one outlier dominating; lower this (e.g. 5.0) if output feels repetitive
+
+  thin_data_warning_threshold: 0.05  # fires a warning if any IPF cell has < 5% of records — signals the pool may be too small
+
+# ── Diversity (S3 only) ───────────────────────────────────────────────────────
+# After sampling, checks that personas come from sufficiently varied source rows.
+diversity:
+  min_unique_ratio: 0.70       # at least 70% of personas must come from unique Epsilon source rows; below this = too much cloning
+  warn_on_duplicate_source: true  # log a warning when the same Epsilon row is used more than once; does not fail the pipeline
+
+# ── Output ────────────────────────────────────────────────────────────────────
+# Filenames for the two output files written to outputs/.
+# Change these per test run to avoid overwriting previous results.
+# Both files are always written regardless of scenario.
+output:
+  jsonl_filename: test1_s3_skeleton.jsonl  # primary output — one JSON object per persona
+  csv_filename: test1_s3_skeleton.csv      # flat version for spreadsheet inspection
+
+  # expected_demo_fields — the complete list of demographic fields a fully enriched persona should have. 
+  # After sampling, any field from this list that is absent from a skeleton's "demographic" section gets added to
+  # "missing_fields" in the output — which is the instruction list Phase 2 (Enrichment) uses to know what to generate.
+  #
+  # Rule of thumb:
+  #   - Fields present in the skeleton → Phase 2 treats as facts, never overrides
+  #   - Fields absent (in missing_fields) → Phase 2 generates from behavioral cues
+  #
+  # Add client-specific fields here if you want Phase 2 to generate them.
+  # Example additions: occupation, marital_status, risk_appetite, num_dependents
+  expected_demo_fields:
+    - age          # always present in S1 (from CRM); often present in S2/S3
+    - income       # always present; S2/S3 derive from Epsilon income brackets
+    - gender       # present if GENDER is in join_features; otherwise generated
+    - education    # rarely in CRM — almost always in missing_fields → Phase 2 generates
+    - tenure_yr    # years as customer; present in S1 if CRM has it
+    - products     # product holdings; present in S1 if CRM has it
+
+# ── Epsilon panel ─────────────────────────────────────────────────────────────
+epsilon:
+
+  # join_features — controls WHICH Epsilon rows are kept for matching.
+  # The pipeline reads this list dynamically — add, remove, or swap entries here without touching any code.
+  #
+  # Per entry:
+  #   col       — Epsilon column name (must exist in the Epsilon CSV)
+  #   role      — internal semantic name; stamped in data_provenance.join_features
+  #   type      — numeric | nominal | ordinal
+  #   transform — how to convert the Epsilon value before comparison:
+  #               direct = take as-is (already a number)
+  #               band_to_midpoint = convert bracket string "$50K-$75K" → 62500
+  #               binary_encode = convert 1.0=M / 2.0=F → "M" / "F"
+  #   tolerance — matching window for numeric types only:
+  #               absolute = ±N units (e.g. ±5 years)
+  #               percentage = ±N% of the CRM value
+  #               range_slack / range_slack_pct = extra buffer on S2 segment ranges
+  #
+  # To swap gender for education: replace the GENDER entry with:
+  #   - col: ADV_HH_EDU_ENH
+  #     role: education
+  #     type: ordinal
+  #     transform: direct
+  join_features:
+  - col: INDIVIDUAL_EXACT_AGE   # Epsilon's individual-level exact age field
+    role: age
+    type: numeric
+    transform: direct           # already numeric, no conversion needed
+    tolerance:
+      absolute: 5               # S1: match Epsilon rows within ±5 years of CRM age
+      range_slack: 2            # S2: add ±2 years buffer on top of segment age range
+      percentage: 0.10          # fallback if absolute matching returns empty pool
+
+  - col: ADV_TGT_INCOME_30      # Epsilon's income field — stored as bracket strings
+    role: income
+    type: numeric
+    transform: band_to_midpoint # converts "$50K-$75K" → 62500 for numeric comparison
+    tolerance:
+      percentage: 0.15          # S1: match Epsilon rows within ±15% of CRM income
+      range_slack_pct: 0.05     # S2: add ±5% buffer on segment income range bounds
+
+  - col: GENDER                 # Epsilon's gender field — stored as 1.0=M / 2.0=F
+    role: gender
+    type: nominal
+    transform: binary_encode    # converts 1.0 → "M", 2.0 → "F" for exact matching
+                                # nominal = exact match, no tolerance band applied
+
+  # payload_columns — controls WHICH Epsilon fields are attached to each skeleton.
+  # Add/remove columns within any group, or add entirely new groups, without touching any code. Group names become keys in the skeleton's "epsilon" section.
+  #
+  # Note: some columns appear in multiple groups below (e.g. MT_MOBILE_BANKING_USERS, INVESTMENT_RESOURCES, WEALTH_RESOURCES) — this is intentional for S3 where the
+  # LLM updated payload based on the query. For production, remove duplicates to keep the skeleton clean.
+  #
+  # To add a new group:
+  #   insurance:
+  #     - MT_MULTI_POLICY_INSURANCE_OWNERS
+  #     - MT_AUTO_INSURANCE_AGENT_SOLD
+  payload_columns:
+    digital_behaviour:
+      - MT_MOBILE_BANKING_USERS      # propensity: mobile banking user
+      - MT_MOBILE_BROWSERS           # propensity: browses on mobile device
+      - MT_FREQUENT_MOBILE_PURCHASERS  # propensity: makes purchases via mobile
+
+    lifestyle:
+      - HOBBIES_CAREER_ADVC_COURSE_ALL  # interest in career advancement courses
+      - MT_CAREER_CHANGERS              # propensity: recently changed careers
+
+    financial_behaviour:
+      - MT_INVEST_TRUSTBANKPREF_CUSTR   # prefers investment/trust banking
+      - OCREDIT_FIN_SERVICES_BANKING    # has banking credit obligations
+      - INVESTMENT_RESOURCES            # investment resource level (ordinal)
+      - WEALTH_RESOURCES                # overall wealth resource level (ordinal)
+
+    wealth_signals:
+      - INVESTMENT_RESOURCES    # investment resource level (ordinal: Low/Medium/High)
+      - WEALTH_RESOURCES        # overall wealth resource level (ordinal)
+      - INVEST_INSUR_INSURANCE_ALL  # has investment-linked insurance products
+
+    propensity_scores:
+      - MT_INVEST_TRUSTBANKPREF_CUSTR  # investment/trust banking preference score
+      - MT_MOBILE_BANKING_USERS        # mobile banking propensity score
+
+    life_stage_triggers:              # life event signals from Epsilon trigger data
+      - NEW_MARRIED_TRIGGER           # recently married
+      - NEW_SINGLE_TRIGGER            # recently became single
+      - EMPTY_NESTER_TRIGGER          # children have left home
+      - NEW_FIRST_CHILD_0_2_TRIGGER   # new child aged 0-2 in household
+      - COLLEGE_GRAD_TRIGGER          # recent college graduate in household
+      - INCOME_TRIGGER                # significant income change detected
+
+# ── Scenario 1 namespace ──────────────────────────────────────────────────────
+# Populated automatically by Step 1 (LLM schema negotiation) on first run.
+# Do not edit manually. Use --skip-schema-negotiation on repeat runs.
+# Each key is a semantic role; value is the CRM column it maps to.
+s1:
+  crm_columns:
+    id: customer_id                  # CRM's unique customer identifier
+    age: age                         # maps directly — column is already named "age"
+    income:
+      source_col: income             # CRM column name
+      transform: currency_to_int     # strips "$" and "," → converts to integer
+    gender:
+      source_col: gender
+      transform: binary_encode       # converts "Male"/"Female" → "M"/"F"
+    digital_usage: digital_usage     # maps directly
+    tenure: tenure_yr                # CRM calls it "tenure_yr"; internal role is "tenure"
+    products: products               # maps directly — binarised in Step 2 CRM profile
+
+# ── Scenario 2 namespace ──────────────────────────────────────────────────────
+# Populated automatically by Step 1 (LLM schema negotiation) on first run.
+# Each key is an internal role; value describes how to read the spec column.
+s2:
+  spec_columns:
+    segment_id:
+      source_col: segment            # spec column "segment" → internal role "segment_id"
+      constraint_type: null          # not used for filtering — just an identifier
+      epsilon_col: null
+    label:
+      source_col: label              # human-readable segment name, passed through as-is
+      constraint_type: null
+      epsilon_col: null
+    age_constraint:
+      source_col: avg_age            # spec has a single avg age, not a range
+      constraint_type: single_value  # → converted to range using age_single_value_slack
+      epsilon_col: INDIVIDUAL_EXACT_AGE
+    income_constraint:
+      source_col: income_bracket     # spec has income as bracket strings e.g. "$100K-$150K"
+      constraint_type: bracket_or_range  # → parsed by bracket_parser
+      epsilon_col: ADV_TGT_INCOME_30
+    allocation:
+      source_col: share_pct          # proportion of total N for this segment
+      constraint_type: null
+      epsilon_col: null
+    ipf_constraints: []              # no additional IPF constraints in this spec
+    passthrough:
+    - source_col: SES                # SES column passed through to skeleton as-is
+      internal_name: SES             # not used for filtering — appears in demographic
+
+# ── Scenario 3 namespace ──────────────────────────────────────────────────────
+# Populated automatically by Step 1 (LLM constraint extraction) on first run.
+# hard_filters: used to filter the Epsilon pool in Step 2
+# soft_targets: used to guide IPF reweighting in Step 3
+# Do not edit manually. Use --skip-schema-negotiation on repeat runs.
+s3:
+  hard_filters:
+    # Each filter below was extracted from the free-text query by the LLM.
+    # confidence < 0.85 means the filter was SKIPPED in Step 2 (below threshold).
+    # With real Epsilon data, confidence scores will be higher.
+    # To apply skipped filters: lower confidence_threshold in schema_negotiation above.
+
+    age_range:
+      epsilon_col: ADV_HH_AGE_CODE_ENH  # Epsilon's age code column (categorical)
+      type: range
+      lower: 35
+      upper: 50
+      value: null
+      confidence: 0.75          # SKIPPED — below 0.85 threshold; fallback used instead
+
+    income_range:
+      epsilon_col: ADV_TGT_INCOME_30
+      type: range
+      lower: 80000
+      upper: 180000
+      value: null
+      confidence: 0.50          # SKIPPED — low confidence; income filtered via join_features fallback
+
+    children_in_household:
+      epsilon_col: NUM_CHILDREN_HH_ENH
+      type: exact               # exact match against pipe-separated allowed values
+      lower: null
+      upper: null
+      value: One child|Two children|Three children|Four children|Five children
+      confidence: 0.67          # SKIPPED — below threshold
+
+    mobile_banking_adoption:
+      epsilon_col: MT_MOBILE_BANKING_USERS
+      type: exact
+      lower: null
+      upper: null
+      value: Rank 01|Rank 02|Rank 03|Rank 04|Rank 05|Ranks 06 to 25
+      confidence: 0.50          # SKIPPED — below threshold
+
+    investment_banking_preference:
+      epsilon_col: MT_INVEST_TRUSTBANKPREF_CUSTR
+      type: exact
+      lower: null
+      upper: null
+      value: Rank 01|Rank 02|Rank 03|Rank 04|Rank 05|Ranks 06 to 25
+      confidence: 0.67          # SKIPPED — below threshold
+
+  soft_targets:
+    # Used by IPF in Step 3 to reweight the filtered pool toward these means.
+    # These are targets, not hard filters — IPF nudges weights, not cuts rows.
+    age_mean: 42.5              # target mean age for the sampled personas
+    income_mean: 130000         # target mean income for the sampled personas
+
+# ── Query (S3 only) ────────────────────────────────────────────────────────────
+query:
+  # raw: the free-text description you write; consumed by Step 1 LLM extraction.
+  # Edit this to change the target audience for S3. On next run (without
+  # --skip-schema-negotiation), the LLM will re-extract hard_filters and
+  # soft_targets from whatever you write here.
+  raw: 'Mid-career professionals aged 35 to 50, household income between $80,000 and
+    $180,000, digitally active with mobile banking habits, likely homeowners or in-market
+    for a mortgage, interested in wealth building and investment products. Married
+    with children, showing signs of life stage transitions such as college planning
+    or empty nester.
+
+    '
+
+  # query_narrative and unmapped_concepts are written back by the LLM after Step 1.
+  # Do not edit these manually — they are informational outputs, not inputs.
+
+  # query_narrative: LLM's interpretation of what the query is asking for.
+  query_narrative: Mid-career professionals aged 35-50 with household income $80K-$180K,
+    demonstrating digital sophistication through mobile banking and browsing habits.
+    Married with children (1-5), showing strong propensity for investment and trust
+    banking products. Likely homeowners or mortgage-qualified with wealth-building
+    orientation. Life stage indicators include college planning and career advancement
+    interests. Target exhibits high financial engagement and digital-first consumer
+    behavior.
+
+  # unmapped_concepts: concepts in the query that the LLM could not map to any
+  # Epsilon column. These are noted but do not cause the pipeline to fail.
+  # They appear in the schema_negotiation_report.txt in outputs/.
+  unmapped_concepts:
+  - homeowner_status              # no direct Epsilon column for homeownership
+  - mortgage_qualification        # in-market mortgage signal not in current join_features
+  - college_planning_intent       # intent signal not directly captured in Epsilon
+  - empty_nester_lifecycle        # EMPTY_NESTER_TRIGGER exists but was low confidence
+  - life_stage_transition_signals # broad concept — individual triggers are in payload
