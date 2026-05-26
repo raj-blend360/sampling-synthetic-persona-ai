@@ -867,6 +867,7 @@ def run(cfg: dict, config_path: Path, args, output_dir: Path) -> None:
     import sys
     from shared.config_loader import load_config
     from shared.epsilon_loader import load_for_scenario2
+    from shared.epsilon_source import load_epsilon_dataframe
     from shared.logger import get_logger
     from shared.skeleton_writer import write_skeletons
 
@@ -875,7 +876,7 @@ def run(cfg: dict, config_path: Path, args, output_dir: Path) -> None:
     spec_df = pd.read_csv(args.spec)
     log.info(f"Spec loaded: {spec_df.shape[0]} rows × {spec_df.shape[1]} columns")
 
-    epsilon_raw_df = pd.read_csv(args.epsilon, low_memory=False)
+    epsilon_raw_df = load_epsilon_dataframe(args.epsilon, args.epsilon_snowflake_table)
     log.info(f"Epsilon loaded: {epsilon_raw_df.shape[0]} rows × {epsilon_raw_df.shape[1]} columns")
 
     # ── Step 1/5: Schema negotiation ─────────────────────────────────────────
