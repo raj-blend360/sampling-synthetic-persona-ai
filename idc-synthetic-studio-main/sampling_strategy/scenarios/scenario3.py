@@ -17,6 +17,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from shared.epsilon_source import load_epsilon_dataframe
 import requests
 
 logger = logging.getLogger(__name__)
@@ -940,7 +942,7 @@ def run(cfg: dict, config_path: Path, args, output_dir: Path) -> None:
 
     log = get_logger("S3")
 
-    epsilon_df = pd.read_csv(args.epsilon, low_memory=False)
+    epsilon_df = load_epsilon_dataframe(args.epsilon, args.epsilon_snowflake_table)
     log.info(f"Epsilon loaded: {epsilon_df.shape[0]} rows × {epsilon_df.shape[1]} columns")
 
     rng = np.random.default_rng(cfg.get("sampling", {}).get("random_state", 42))

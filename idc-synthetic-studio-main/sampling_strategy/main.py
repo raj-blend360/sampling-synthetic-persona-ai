@@ -55,6 +55,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--dictionary", metavar="DICT_FILE", help="[S3] Epsilon data dictionary xlsx file")
     # Common
     parser.add_argument("--epsilon", metavar="EPSILON_FILE", help="Epsilon panel CSV file (all scenarios)")
+    parser.add_argument("--epsilon-snowflake-table", metavar="DB.SCHEMA.TABLE",
+                        help="Snowflake table to use as Epsilon input (all scenarios)")
     parser.add_argument("--skip-schema-negotiation", action="store_true",
                         help="Skip LLM schema negotiation and use cached config")
     return parser.parse_args(argv)
@@ -64,8 +66,8 @@ def _validate_s1(args: argparse.Namespace) -> None:
     missing = []
     if not args.crm:
         missing.append("--crm")
-    if not args.epsilon:
-        missing.append("--epsilon")
+    if not args.epsilon and not args.epsilon_snowflake_table:
+        missing.append("--epsilon or --epsilon-snowflake-table")
     if missing:
         print(f"ERROR: Scenario 1 requires: {', '.join(missing)}", file=sys.stderr)
         sys.exit(1)
@@ -75,8 +77,8 @@ def _validate_s2(args: argparse.Namespace) -> None:
     missing = []
     if not args.spec:
         missing.append("--spec")
-    if not args.epsilon:
-        missing.append("--epsilon")
+    if not args.epsilon and not args.epsilon_snowflake_table:
+        missing.append("--epsilon or --epsilon-snowflake-table")
     if not args.n:
         missing.append("--n")
     if missing:
@@ -89,8 +91,8 @@ def _validate_s2(args: argparse.Namespace) -> None:
 
 def _validate_s3(args: argparse.Namespace) -> None:
     missing = []
-    if not args.epsilon:
-        missing.append("--epsilon")
+    if not args.epsilon and not args.epsilon_snowflake_table:
+        missing.append("--epsilon or --epsilon-snowflake-table")
     if not args.dictionary:
         missing.append("--dictionary")
     if not args.n:

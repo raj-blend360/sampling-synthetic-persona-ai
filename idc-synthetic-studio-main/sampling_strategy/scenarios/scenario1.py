@@ -26,6 +26,7 @@ import requests
 from shared.bracket_parser import bracket_midpoint
 from shared.config_loader import load_config, update_config
 from shared.epsilon_loader import load_for_scenario1
+from shared.epsilon_source import load_epsilon_dataframe
 from shared.logger import get_logger
 from shared.skeleton_writer import write_skeletons
 
@@ -888,7 +889,7 @@ def run(cfg: dict, config_path: Path, args: argparse.Namespace, output_dir: Path
     print(f"  Shape: {crm_raw.shape[0]} rows x {crm_raw.shape[1]} columns")
 
     print(f"\nLoading Epsilon: {args.epsilon}")
-    epsilon_raw = pd.read_csv(args.epsilon, low_memory=False)
+    epsilon_raw = load_epsilon_dataframe(args.epsilon, args.epsilon_snowflake_table)
     print(f"  Shape: {epsilon_raw.shape[0]} rows x {epsilon_raw.shape[1]} columns")
 
     schema_mode = "config_confirmed"

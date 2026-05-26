@@ -145,6 +145,33 @@ python main.py --epsilon data/epsilon_panel.csv --dictionary data/epsilon_dictio
 python main.py --config path/to/other_config.yaml --crm data/crm.csv --epsilon data/eps.csv
 ```
 
+
+### Epsilon Source Options (CSV or Snowflake)
+
+You can now provide Epsilon input using either:
+- `--epsilon <path/to/file.csv>`
+- `--epsilon-snowflake-table <DB.SCHEMA.TABLE>`
+
+Use **exactly one** of these flags per run.
+
+When using Snowflake, credentials/config must come from environment variables (best practice):
+
+```bash
+export SNOWFLAKE_ACCOUNT=...
+export SNOWFLAKE_USER=...
+export SNOWFLAKE_PASSWORD=...
+export SNOWFLAKE_WAREHOUSE=...
+export SNOWFLAKE_DATABASE=...
+export SNOWFLAKE_SCHEMA=...
+# Optional
+export SNOWFLAKE_ROLE=...
+```
+
+Example:
+```bash
+python main.py --epsilon-snowflake-table PROD_DB.MART.EPSILON_PANEL --dictionary data/epsilon_dictionary.xlsx --n 50
+```
+
 ## Understanding the Output
 
 Two files are always written to `outputs/`:
